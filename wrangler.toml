@@ -1,0 +1,27 @@
+name = "zahine-edit"
+main = "dist/index.js"
+type = "javascript"
+account_id = ""
+workers_dev = true
+route = ""
+zone_id = ""
+
+[build]
+command = "npm run build"
+cwd = "./"
+watch_paths = ["src/**/*.js", "src/**/*.jsx"]
+
+[build.upload]
+format = "service-worker"
+
+[env.production]
+vars = { ENVIRONMENT = "production" }
+
+[[analytics]]
+enabled = true
+
+[triggers.crons]
+crons = ["0 0 * * 0"]  # Weekly report generation
+
+[limits]
+cpu_seconds = 30
