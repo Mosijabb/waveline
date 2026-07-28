@@ -676,7 +676,7 @@ export default function Waveline() {
       // This corrects Whisper's imprecise timestamps so segment edges
       // visually align with natural pauses — and makes all cuts sample-clean.
       const snapped = snapToSilence(segs, peaksRef.current, durationRef.current);
-      setTranscript(snapped); setDeletedRanges([]); setUndoStack([]);
+      setTranscript(segs); setDeletedRanges([]); setUndoStack([]);
       toast(`Done — ${snapped.length} segments`,'success');
     }catch(err){toast('Transcription error: '+err.message,'error');}
     finally{setIsTranscribing(false);}
@@ -715,11 +715,12 @@ const deleteSegment=useCallback(seg=>{
     const segs=transcriptSnap.current;
     const idx=segs.findIndex(s=>s.id===seg.id);
     const next=segs[idx+1];
-    // Always cut from seg.start to next.start + 100ms safety margin
-    // The 100ms covers any Whisper timestamp inaccuracy + speech tail
+    // Cut from seg.start to:
+    // - if next exists: next.start + 200ms (covers any tail spillover)
+    // - if last segment: seg.end + 500ms
     const end=next
-      ? Math.min(durationRef.current, next.start+0.1)  // next.start + 100ms
-      : Math.min(durationRef.current, seg.end+0.5);
+      ? Math.min(durationRef.current, next.start + 0.2)  // next.start + 200ms aggressive pad
+      : Math.min(durationRef.current, seg.end + 0.5);
     deleteRange({start:seg.start,end},`"${seg.text.slice(0,20)}…"`);
   },[deleteRange]);
 
