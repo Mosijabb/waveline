@@ -715,13 +715,37 @@ const deleteSegment=useCallback(seg=>{
     const segs=transcriptSnap.current;
     const idx=segs.findIndex(s=>s.id===seg.id);
     const next=segs[idx+1];
-    // Cut from seg.start to:
-    // - if next exists: next.start + 200ms (covers any tail spillover)
-    // - if last segment: seg.end + 500ms
-    const end=next
-      ? Math.min(durationRef.current, next.start + 0.2)  // next.start + 200ms aggressive pad
-      : Math.min(durationRef.current, seg.end + 0.5);
-    deleteRange({start:seg.start,end},`"${seg.text.slice(0,20)}…"`);
+
+    if (!next) {
+      // Last segment: cut to end
+      deleteRange({start:seg.start, end:durationRef.current},`"${seg.text.slice(0,20)}…"`);
+      return;
+    }
+
+    // CRITICAL: scan forward from next.start until amplitude > 0.02
+    // This finds where the NEXT segment's actual speech begins
+    const buf = audioBufferRef.current;
+    if (!buf) {
+      deleteRange({start:seg.start, end:next.start},`"${seg.text.slice(0,20)}…"`);
+      return;
+    }
+
+    const sr = buf.sampleRate;
+    const ch = buf.getChannelData(0);
+    const SPEECH_THRESHOLD = 0.02;
+    const searchStart = Math.floor(next.start * sr);
+    const searchEnd = Math.ceil((next.start + 1.0) * sr);
+
+    let actualSpeechStart = next.start;
+    for (let i = searchStart; i < searchEnd && i < ch.length; i++) {
+      if (Math.abs(ch[i]) > SPEECH_THRESHOLD) {
+        actualSpeechStart = i / sr;
+        break;
+      }
+    }
+
+    // Cut from seg.start to where next segment's actual speech begins
+    deleteRange({start:seg.start, end:actualSpeechStart},`"${seg.text.slice(0,20)}…"`);
   },[deleteRange]);
 
   const handleUndo=useCallback(()=>{
