@@ -711,13 +711,15 @@ export default function Waveline() {
   //
   // If there is no following segment (last chunk), we pad 500ms and cut to
   // end-of-file — again more reliable than trying to guess Whisper's offset.
-  const deleteSegment=useCallback(seg=>{
+const deleteSegment=useCallback(seg=>{
     const segs=transcriptSnap.current;
     const idx=segs.findIndex(s=>s.id===seg.id);
     const next=segs[idx+1];
+    // Always cut from seg.start to next.start + 100ms safety margin
+    // The 100ms covers any Whisper timestamp inaccuracy + speech tail
     const end=next
-      ? next.start                                             // ← always cut to next seg
-      : Math.min(durationRef.current, seg.end+0.5);           // ← last seg: +500ms pad
+      ? Math.min(durationRef.current, next.start+0.1)  // next.start + 100ms
+      : Math.min(durationRef.current, seg.end+0.5);
     deleteRange({start:seg.start,end},`"${seg.text.slice(0,20)}…"`);
   },[deleteRange]);
 
