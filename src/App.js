@@ -716,36 +716,41 @@ const deleteSegment=useCallback(seg=>{
     const idx=segs.findIndex(s=>s.id===seg.id);
     const next=segs[idx+1];
 
-    if (!next) {
-      // Last segment: cut to end
-      deleteRange({start:seg.start, end:durationRef.current},`"${seg.text.slice(0,20)}…"`);
+    if (!next || !audioBufferRef.current) {
+      const end = next ? next.start : Math.min(durationRef.current, seg.end+1.0);
+      deleteRange({start:seg.start, end},`"${seg.text.slice(0,20)}…"`);
       return;
     }
 
-    // CRITICAL: scan forward from next.start until amplitude > 0.02
-    // This finds where the NEXT segment's actual speech begins
     const buf = audioBufferRef.current;
-    if (!buf) {
-      deleteRange({start:seg.start, end:next.start},`"${seg.text.slice(0,20)}…"`);
-      return;
-    }
-
     const sr = buf.sampleRate;
     const ch = buf.getChannelData(0);
-    const SPEECH_THRESHOLD = 0.02;
-    const searchStart = Math.floor(next.start * sr);
-    const searchEnd = Math.ceil((next.start + 1.0) * sr);
 
-    let actualSpeechStart = next.start;
-    for (let i = searchStart; i < searchEnd && i < ch.length; i++) {
-      if (Math.abs(ch[i]) > SPEECH_THRESHOLD) {
-        actualSpeechStart = i / sr;
-        break;
+    // Compute RMS energy in 10ms windows
+    const windowSize = Math.floor(sr * 0.01); // 10ms
+    const searchStart = Math.floor(next.start * sr);
+    const searchEnd = Math.ceil(Math.min(next.start + 2.0, durationRef.current) * sr);
+
+    let maxRMS = 0;
+    let maxRMSIdx = searchStart;
+
+    for (let i = searchStart; i < searchEnd - windowSize; i += windowSize) {
+      let sum = 0;
+      for (let j = 0; j < windowSize; j++) {
+        sum += ch[i+j] * ch[i+j];
+      }
+      const rms = Math.sqrt(sum / windowSize);
+      if (rms > maxRMS) {
+        maxRMS = rms;
+        maxRMSIdx = i;
       }
     }
 
-    // Cut from seg.start to where next segment's actual speech begins
-    deleteRange({start:seg.start, end:actualSpeechStart},`"${seg.text.slice(0,20)}…"`);
+    // Cut **before** the loudest point in next segment
+    // This ensures we remove all of deleted segment + keep all of next segment
+    const cutEnd = Math.max(seg.end + 0.01, (maxRMSIdx - windowSize) / sr);
+
+    deleteRange({start:seg.start, end:cutEnd},`"${seg.text.slice(0,20)}…"`);
   },[deleteRange]);
 
   const handleUndo=useCallback(()=>{
