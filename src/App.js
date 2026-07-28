@@ -141,63 +141,38 @@ const encodeWAV = ({ channels, sampleRate, length, numberOfChannels: nCh }) => {
 // It also scans inward from each segment's own start/end to trim any
 // leading/trailing silence that Whisper included inside the segment.
 // ═══════════════════════════════════════════
-const snapToSilence = (segs, peaks, dur) => {
-  if (!segs.length || !peaks || !dur) return segs;
-  const n   = peaks.length;
-  const toI = t => Math.min(n-1, Math.max(0, Math.round(t/dur*n)));
-  const toT = i => (i/n)*dur;
+const snapToSilence = (segs, peaks, duration) => {
+  if (!peaks || !duration || segs.length === 0) return segs;
 
-  // Find the index of minimum amplitude between two peak indices
-  const minInRange = (a, b) => {
-    if (b <= a) return a;
-    let minV = Infinity, minI = a;
-    for (let i = a; i <= b && i < n; i++) {
-      if (peaks[i] < minV) { minV = peaks[i]; minI = i; }
-    }
-    return minI;
-  };
+  const result = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = { ...segs[i] };
+    const next = segs[i + 1];
 
-  // Trim leading silence: scan forward from idx until amplitude >= threshold
-  const firstAbove = (fromI, toI_, thr) => {
-    for (let i = fromI; i <= toI_; i++) if (peaks[i] >= thr) return Math.max(fromI, i-1);
-    return toI_;
-  };
-
-  // Trim trailing silence: scan backward from idx until amplitude >= threshold
-  const lastAbove = (fromI, toI_, thr) => {
-    for (let i = toI_; i >= fromI; i--) if (peaks[i] >= thr) return Math.min(toI_, i+1);
-    return fromI;
-  };
-
-  const SPEECH_THR = 0.03; // amplitude below this = silence
-  const result = segs.map(s => ({...s}));
-
-  for (let i = 0; i < result.length; i++) {
-    const seg = result[i];
-    const next = result[i+1];
-
-    // 1. Tighten this segment's own start: skip any leading silence Whisper included
-    const maxTrimStart = toI(Math.min(seg.end - 0.05, seg.start + 0.4)); // look up to 400ms in
-    const speechStart  = firstAbove(toI(seg.start), maxTrimStart, SPEECH_THR);
-    result[i].start    = toT(speechStart);
-
-    // 2. Tighten this segment's own end: skip trailing silence Whisper included
-    const minTrimEnd = toI(Math.max(seg.start + 0.05, seg.end - 0.4)); // look up to 400ms back
-    const speechEnd  = lastAbove(minTrimEnd, toI(seg.end), SPEECH_THR);
-    result[i].end    = toT(speechEnd);
-
-    // 3. Snap the boundary between this and next segment to the deepest silence in the gap
     if (next) {
-      const gapA = toI(result[i].end);
-      const gapB = toI(next.start);
-      if (gapB > gapA) {
-        const silI = minInRange(gapA, gapB);
-        result[i].end   = toT(silI);
-        result[i+1].start = toT(silI);
+      // Search the gap between this seg's end and the next seg's start
+      const gapStart = seg.end;
+      const gapEnd = next.start;
+      if (gapEnd > gapStart + 0.02) {
+        // Find the minimum peak amplitude in this gap
+        let minPeak = 1;
+        let bestTime = gapStart;
+        const step = 0.005; // 5ms precision
+        for (let t = gapStart; t <= gapEnd; t += step) {
+          const px = t / duration * peaks.length;
+          const idx = Math.floor(px);
+          const peak = peaks[idx] || 0;
+          if (peak < minPeak) {
+            minPeak = peak;
+            bestTime = t;
+          }
+        }
+        // Move the end of the current segment to the quietest point
+        seg.end = bestTime;
       }
     }
+    result.push(seg);
   }
-
   return result;
 };
 
@@ -559,7 +534,8 @@ export default function Waveline() {
       if((e.ctrlKey||e.metaKey)&&e.code==='KeyZ') { e.preventDefault(); handleUndo(); }
       if(e.key==='+'||e.key==='=') { e.preventDefault(); setZoom(z=>Math.min(50,z*1.5)); }
       if(e.key==='-')           { e.preventDefault(); setZoom(z=>Math.max(.05,z/1.5)); }
-      if(e.code==='Delete'&&selection&&selection.end-selection.start>0.05) { e.preventDefault(); deleteRange(selection); }
+      // DELETION — use smart handler
+      if(e.code==='Delete'&&selection&&selection.end-selection.start>0.05) { e.preventDefault(); handleDeleteSelection(); }
       // Nudge selection boundaries with Shift+arrow (10ms precision)
       if(selection&&e.shiftKey&&e.altKey) {
         const NUDGE=0.01;
@@ -676,7 +652,8 @@ export default function Waveline() {
       // This corrects Whisper's imprecise timestamps so segment edges
       // visually align with natural pauses — and makes all cuts sample-clean.
       const snapped = snapToSilence(segs, peaksRef.current, durationRef.current);
-      setTranscript(segs); setDeletedRanges([]); setUndoStack([]);
+      setTranscript(snapped);
+      setDeletedRanges([]); setUndoStack([]);
       toast(`Done — ${snapped.length} segments`,'success');
     }catch(err){toast('Transcription error: '+err.message,'error');}
     finally{setIsTranscribing(false);}
@@ -711,47 +688,38 @@ export default function Waveline() {
   //
   // If there is no following segment (last chunk), we pad 500ms and cut to
   // end-of-file — again more reliable than trying to guess Whisper's offset.
-const deleteSegment=useCallback(seg=>{
+  const deleteSegment=useCallback(seg=>{
     const segs=transcriptSnap.current;
     const idx=segs.findIndex(s=>s.id===seg.id);
     const next=segs[idx+1];
-
-    if (!next || !audioBufferRef.current) {
-      const end = next ? next.start : Math.min(durationRef.current, seg.end+1.0);
-      deleteRange({start:seg.start, end},`"${seg.text.slice(0,20)}…"`);
-      return;
-    }
-
-    const buf = audioBufferRef.current;
-    const sr = buf.sampleRate;
-    const ch = buf.getChannelData(0);
-
-    // Compute RMS energy in 10ms windows
-    const windowSize = Math.floor(sr * 0.01); // 10ms
-    const searchStart = Math.floor(next.start * sr);
-    const searchEnd = Math.ceil(Math.min(next.start + 2.0, durationRef.current) * sr);
-
-    let maxRMS = 0;
-    let maxRMSIdx = searchStart;
-
-    for (let i = searchStart; i < searchEnd - windowSize; i += windowSize) {
-      let sum = 0;
-      for (let j = 0; j < windowSize; j++) {
-        sum += ch[i+j] * ch[i+j];
-      }
-      const rms = Math.sqrt(sum / windowSize);
-      if (rms > maxRMS) {
-        maxRMS = rms;
-        maxRMSIdx = i;
-      }
-    }
-
-    // Cut **before** the loudest point in next segment
-    // This ensures we remove all of deleted segment + keep all of next segment
-    const cutEnd = Math.max(seg.end + 0.01, (maxRMSIdx - windowSize) / sr);
-
-    deleteRange({start:seg.start, end:cutEnd},`"${seg.text.slice(0,20)}…"`);
+    // Cut from seg.start to:
+    // - if next exists: next.start + 200ms (covers any tail spillover)
+    // - if last segment: seg.end + 500ms
+    const end=next
+      ? Math.min(durationRef.current, next.start + 0.2)  // next.start + 200ms aggressive pad
+      : Math.min(durationRef.current, seg.end + 0.5);
+    deleteRange({start:seg.start,end},`"${seg.text.slice(0,20)}…"`);
   },[deleteRange]);
+
+  // Smart deletion for selections: if selection exactly matches a transcript segment,
+  // use deleteSegment (which removes the tail). Otherwise fallback to raw deleteRange.
+  const handleDeleteSelection = useCallback(() => {
+    if (!selection || selection.end - selection.start < 0.05) return;
+    const segs = transcriptSnap.current;
+    let matchedSeg = null;
+    // Check if the selection exactly snaps to a segment (allowing 0.05s tolerance)
+    for (const seg of segs) {
+      if (Math.abs(selection.start - seg.start) < 0.05 && Math.abs(selection.end - seg.end) < 0.05) {
+        matchedSeg = seg;
+        break;
+      }
+    }
+    if (matchedSeg) {
+      deleteSegment(matchedSeg);
+    } else {
+      deleteRange(selection);
+    }
+  }, [selection, deleteSegment, deleteRange]);
 
   const handleUndo=useCallback(()=>{
     if(!undoStack.length){toast('Nothing to undo','info');return;}
@@ -915,10 +883,10 @@ const deleteSegment=useCallback(seg=>{
 
                 <div style={{flex:1}}/>
 
-                {/* Delete selection */}
+                {/* Delete selection — use smart handler */}
                 {hasSelection&&(
                   <div style={{display:'flex',gap:4,animation:'wl-slideIn .15s ease'}}>
-                    <button onClick={()=>deleteRange(selection)}
+                    <button onClick={handleDeleteSelection}
                       style={{display:'flex',alignItems:'center',gap:6,padding:'5px 12px',background:T.error+'22',border:`1px solid ${T.error}66`,borderRadius:7,color:T.error,cursor:'pointer',fontSize:12,fontWeight:700,fontFamily:'inherit'}}>
                       <Scissors size={12}/> Cut {fmtDur(selSize)} (Del)
                     </button>
