@@ -6,6 +6,10 @@ import {
   Edit3, Check, X, Mic, Scissors, RotateCcw, Save,
   AlignLeft
 } from 'lucide-react';
+import {
+  fmt, fmtMs, fmtDur, fmtSRT, computePeaks, mergeRanges, keepRangesFrom,
+  toEditedTime, spliceBuffer, encodeWAV, snapToSilence, segmentsFromWhisper, CROSSFADE_MS,
+} from './lib/audio';
 
 // ═══════════════════════════════════════════
 // TOKENS
@@ -27,27 +31,23 @@ const T = {
 const PX_PER_SEC    = 100;
 
 const SNAP_PX       = 10;    // snap-to-segment within 10px
-const CROSSFADE_MS  = 8;     // ms of linear fade at each splice point
+// Deleting a segment cuts from its start to the next segment's start plus
+// this pad (Whisper start times tend to be late). Deliberate product choice.
+const NEXT_SEG_PAD  = 0.2;
+const LAST_SEG_PAD  = 0.5;
+const LARGE_FILE_MB = 150;   // warn: whole file is decoded into memory
+const GROQ_MAX_MB   = 25;    // Groq free-tier upload limit
 
-// ═══════════════════════════════════════════
-// UTILS
-// ═══════════════════════════════════════════
-const fmt = s => {
-  if (!Number.isFinite(s)||s<0) return '0:00';
-  return `${Math.floor(s/60)}:${Math.floor(s%60).toString().padStart(2,'0')}`;
-};
-const fmtMs = s => {
-  if (!Number.isFinite(s)||s<0) return '0:00.0';
-  return `${Math.floor(s/60)}:${(s%60).toFixed(1).padStart(4,'0')}`;
-};
-const fmtDur = s => {
-  if (!Number.isFinite(s)||s<0) return '0s';
-  if (s<60) return `${s.toFixed(1)}s`;
-  return `${Math.floor(s/60)}m ${(s%60).toFixed(0)}s`;
-};
-const fmtSRT = s => {
-  const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),sc=Math.floor(s%60),ms=Math.round((s%1)*1000);
-  return [h,m,sc].map(n=>String(n).padStart(2,'0')).join(':')+','+String(ms).padStart(3,'0');
+const isAudioFile = f => !!f && (f.type.startsWith('audio/') || /\.(mp3|wav|m4a|aac|flac|ogg|oga|opus|webm|mp4)$/i.test(f.name));
+
+// Trigger a download and release the blob URL afterwards (avoids leaking
+// large WAV blobs for the lifetime of the tab).
+const downloadBlob = (blob, name) => {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 };
 
 // ═══════════════════════════════════════════
@@ -56,124 +56,27 @@ const fmtSRT = s => {
 const decodeFile = async (file, numPts=4000) => {
   const ab=await file.arrayBuffer();
   const actx=new (window.AudioContext||window.webkitAudioContext)();
-  const buf=await actx.decodeAudioData(ab);
-  await actx.close();
-  const ch=buf.getChannelData(0), block=Math.floor(ch.length/numPts);
-  const peaks=new Float32Array(numPts);
-  for (let i=0;i<numPts;i++) {
-    let max=0, base=i*block;
-    for (let j=0;j<block;j++) { const v=Math.abs(ch[base+j]); if(v>max) max=v; }
-    peaks[i]=max;
+  try {
+    const buf=await actx.decodeAudioData(ab);
+    const chans=[];
+    for (let c=0;c<buf.numberOfChannels;c++) chans.push(buf.getChannelData(c));
+    return { peaks: computePeaks(chans, numPts), audioBuffer: buf };
+  } finally {
+    actx.close().catch(()=>{});
   }
-  return { peaks, audioBuffer: buf };
 };
 
-// ═══════════════════════════════════════════
-// AUDIO: splice with cross-fade at cut points
-// This fixes the "click" at every edit boundary
-// ═══════════════════════════════════════════
-const spliceBuffer = (orig, keepRanges) => {
-  const sr=orig.sampleRate, nCh=orig.numberOfChannels;
-  const dur=orig.length/sr;
-  // Conservative rounding:
-  //   start = Math.ceil  → never start keeping BEFORE the cut truly ends
-  //   end   = Math.floor → never keep PAST where the next cut begins
-  // Both lose at most 1 sample (0.023 ms at 44.1 kHz) — completely inaudible.
-  const ranges = keepRanges
-    .map(r => ({
-      start: r.start <= 0.0001     ? 0           : Math.ceil(r.start * sr),
-      end:   r.end   >= dur-0.0001 ? orig.length : Math.floor(r.end * sr),
-    }))
-    .filter(r => r.end > r.start);
-  if (!ranges.length) return null;
-
-  const total = ranges.reduce((a,r)=>a+(r.end-r.start),0);
-  const fadeSamples = Math.max(1, Math.round(CROSSFADE_MS * sr / 1000)); // e.g. 8ms → 353 samples
-
-  const channels = [];
-  for (let ch=0; ch<nCh; ch++) {
-    const src=orig.getChannelData(ch), dst=new Float32Array(total);
-    let off=0;
-    for (let ri=0; ri<ranges.length; ri++) {
-      const r=ranges[ri], len=r.end-r.start;
-      dst.set(src.subarray(r.start,r.end), off);
-      const fade=Math.min(fadeSamples, Math.floor(len/4));
-      // Fade-in at start of segment (except the very first one)
-      if (ri>0 && fade>0)
-        for (let i=0;i<fade;i++) dst[off+i] *= i/fade;
-      // Fade-out at end of segment (except the very last one)
-      if (ri<ranges.length-1 && fade>0)
-        for (let i=0;i<fade;i++) dst[off+len-1-i] *= i/fade;
-      off+=len;
-    }
-    channels.push(dst);
-  }
-  return { channels, sampleRate: sr, length: total, numberOfChannels: nCh };
-};
-
-// ═══════════════════════════════════════════
-// AUDIO: encode WAV
-// ═══════════════════════════════════════════
-const encodeWAV = ({ channels, sampleRate, length, numberOfChannels: nCh }) => {
-  const data=length*nCh*2, ab=new ArrayBuffer(44+data), v=new DataView(ab);
-  const s=(o,t)=>t.split('').forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
-  s(0,'RIFF'); v.setUint32(4,36+data,true); s(8,'WAVE'); s(12,'fmt ');
-  v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,nCh,true);
-  v.setUint32(24,sampleRate,true); v.setUint32(28,sampleRate*nCh*2,true);
-  v.setUint16(32,nCh*2,true); v.setUint16(34,16,true);
-  s(36,'data'); v.setUint32(40,data,true);
-  let off=44;
-  for (let i=0;i<length;i++)
-    for (let ch=0;ch<nCh;ch++) {
-      v.setInt16(off, Math.round(Math.max(-1,Math.min(1,channels[ch][i]))*0x7FFF), true);
-      off+=2;
-    }
-  return new Blob([ab],{type:'audio/wav'});
-};
-
-// ═══════════════════════════════════════════
-// SNAP SEGMENT BOUNDARIES TO SILENCE
-//
-// Whisper timestamps land mid-audio. This function moves every boundary
-// to the lowest-amplitude (quietest) point within the gap between two
-// adjacent segments, so segment edges visually fall at natural silences.
-//
-// It also scans inward from each segment's own start/end to trim any
-// leading/trailing silence that Whisper included inside the segment.
-// ═══════════════════════════════════════════
-const snapToSilence = (segs, peaks, duration) => {
-  if (!peaks || !duration || segs.length === 0) return segs;
-
-  const result = [];
-  for (let i = 0; i < segs.length; i++) {
-    const seg = { ...segs[i] };
-    const next = segs[i + 1];
-
-    if (next) {
-      // Search the gap between this seg's end and the next seg's start
-      const gapStart = seg.end;
-      const gapEnd = next.start;
-      if (gapEnd > gapStart + 0.02) {
-        // Find the minimum peak amplitude in this gap
-        let minPeak = 1;
-        let bestTime = gapStart;
-        const step = 0.005; // 5ms precision
-        for (let t = gapStart; t <= gapEnd; t += step) {
-          const px = t / duration * peaks.length;
-          const idx = Math.floor(px);
-          const peak = peaks[idx] || 0;
-          if (peak < minPeak) {
-            minPeak = peak;
-            bestTime = t;
-          }
-        }
-        // Move the end of the current segment to the quietest point
-        seg.end = bestTime;
-      }
-    }
-    result.push(seg);
-  }
-  return result;
+// Size a canvas for the device pixel ratio so it is sharp on HiDPI screens.
+// Returns a context already scaled so drawing code can use CSS pixels.
+const prepCanvas = canvas => {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth || canvas.width / dpr, H = canvas.clientHeight || canvas.height / dpr;
+  const bw = Math.max(1, Math.round(W * dpr)), bh = Math.max(1, Math.round(H * dpr));
+  if (canvas.width !== bw) canvas.width = bw;
+  if (canvas.height !== bh) canvas.height = bh;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, W, H };
 };
 
 // ═══════════════════════════════════════════
@@ -181,7 +84,7 @@ const snapToSilence = (segs, peaks, duration) => {
 // ═══════════════════════════════════════════
 const drawRuler = (canvas, duration, pxPerSec, scrollLeft) => {
   if (!canvas||!duration) return;
-  const ctx=canvas.getContext('2d'), W=canvas.width, H=canvas.height;
+  const { ctx, W, H } = prepCanvas(canvas);
   ctx.clearRect(0,0,W,H); ctx.fillStyle=T.surface; ctx.fillRect(0,0,W,H);
   const vis=W/pxPerSec;
   let tick=1;
@@ -209,7 +112,7 @@ const drawRuler = (canvas, duration, pxPerSec, scrollLeft) => {
 const drawWaveform = (canvas, peaks, duration, currentTime, pxPerSec, scrollLeft,
                       deletedRanges=[], selection=null, segments=[], snapIndicator=null) => {
   if (!canvas||!peaks||!duration) return;
-  const ctx=canvas.getContext('2d'), W=canvas.width, H=canvas.height, midY=H/2;
+  const { ctx, W, H } = prepCanvas(canvas), midY=H/2;
   const totalW=duration*pxPerSec, pStep=peaks.length/totalW;
   ctx.clearRect(0,0,W,H); ctx.fillStyle=T.surface; ctx.fillRect(0,0,W,H);
 
@@ -303,16 +206,15 @@ const drawWaveform = (canvas, peaks, duration, currentTime, pxPerSec, scrollLeft
 // COMPONENTS
 // ═══════════════════════════════════════════
 function Toast({ toasts, onDismiss }) {
-  if(!toasts.length) return null;
   return (
-    <div style={{position:'fixed',bottom:20,right:20,zIndex:9999,display:'flex',flexDirection:'column',gap:8,pointerEvents:'none'}}>
+    <div role="status" aria-live="polite" style={{position:'fixed',bottom:20,right:20,zIndex:9999,display:'flex',flexDirection:'column',gap:8,pointerEvents:'none'}}>
       {toasts.map(t=>(
         <div key={t.id} style={{pointerEvents:'all',display:'flex',alignItems:'center',gap:10,padding:'10px 14px',borderRadius:8,maxWidth:360,
           background:t.type==='error'?'#2A0E0E':t.type==='success'?'#0D2018':t.type==='warn'?'#1E1500':T.raised,
           border:`1px solid ${t.type==='error'?'#7A1A1A':t.type==='success'?'#1A5A30':t.type==='warn'?'#5A3800':T.border}`,
           color:T.text,fontSize:13,boxShadow:'0 4px 20px rgba(0,0,0,0.5)',animation:'wl-slideIn .2s ease'}}>
           <span style={{flex:1}}>{t.msg}</span>
-          <button onClick={()=>onDismiss(t.id)} style={{background:'none',border:'none',color:T.muted,cursor:'pointer',fontSize:17,lineHeight:1}}>×</button>
+          <button onClick={()=>onDismiss(t.id)} aria-label="Dismiss" style={{background:'none',border:'none',color:T.muted,cursor:'pointer',fontSize:17,lineHeight:1}}>×</button>
         </div>
       ))}
     </div>
@@ -322,7 +224,7 @@ function Toast({ toasts, onDismiss }) {
 function IconBtn({ onClick, title, children, active, danger, style: sx={}, disabled }) {
   const [hov,setHov]=useState(false);
   return (
-    <button onClick={onClick} title={title} disabled={disabled}
+    <button type="button" onClick={onClick} title={title} aria-label={title} disabled={disabled}
       onMouseEnter={()=>setHov(true)} onMouseLeave={()=>setHov(false)}
       style={{background:active?T.accent:hov&&!disabled?T.raised:'transparent',border:'none',cursor:disabled?'default':'pointer',padding:'5px 7px',borderRadius:6,
         color:disabled?T.muted:danger?T.error:active?'#fff':hov?T.text:T.textSec,display:'flex',alignItems:'center',justifyContent:'center',gap:4,
@@ -423,6 +325,8 @@ export default function Waveline() {
   const transcriptSnap  = useRef([]);   // mirror of transcript for snap logic in closures
   const durationRef     = useRef(0);
   const peaksRef        = useRef(null); // mirror of peaks — available synchronously in async callbacks
+  const loadIdRef       = useRef(0);    // bumps on every load/remove; stale async results are dropped
+  const audioUrlRef     = useRef('');
 
   const toast = useCallback((msg,type='info')=>{
     const id=Date.now()+Math.random();
@@ -520,33 +424,14 @@ export default function Waveline() {
     return()=>{ window.removeEventListener('mousemove',onMove); window.removeEventListener('mouseup',onUp); };
   },[isDragging,dragStart,getSnap]);
 
-  // keyboard
+  // keyboard — the listener is attached once and always calls the latest
+  // handler (avoids stale closures over seek/undo/selection).
+  const keyHandlerRef=useRef(null);
   useEffect(()=>{
-    const h=e=>{
-      const tag=document.activeElement?.tagName;
-      if(tag==='INPUT'||tag==='TEXTAREA') return;
-      if(e.code==='Space')      { e.preventDefault(); handlePlayPause(); }
-      if(e.code==='ArrowLeft')  { e.preventDefault(); seek(Math.max(0,currentTime-(e.shiftKey?10:5))); }
-      if(e.code==='ArrowRight') { e.preventDefault(); seek(Math.min(duration,currentTime+(e.shiftKey?10:5))); }
-      if(e.code==='Home')       { e.preventDefault(); seek(0); }
-      if(e.code==='End')        { e.preventDefault(); seek(duration); }
-      if(e.code==='Escape')     { setSelection(null); setContextMenu(null); }
-      if((e.ctrlKey||e.metaKey)&&e.code==='KeyZ') { e.preventDefault(); handleUndo(); }
-      if(e.key==='+'||e.key==='=') { e.preventDefault(); setZoom(z=>Math.min(50,z*1.5)); }
-      if(e.key==='-')           { e.preventDefault(); setZoom(z=>Math.max(.05,z/1.5)); }
-      // DELETION — use smart handler
-      if(e.code==='Delete'&&selection&&selection.end-selection.start>0.05) { e.preventDefault(); handleDeleteSelection(); }
-      // Nudge selection boundaries with Shift+arrow (10ms precision)
-      if(selection&&e.shiftKey&&e.altKey) {
-        const NUDGE=0.01;
-        if(e.code==='ArrowRight') { e.preventDefault(); setSelection(s=>s?{...s,end:Math.min(duration,s.end+NUDGE)}:s); }
-        if(e.code==='ArrowLeft')  { e.preventDefault(); setSelection(s=>s?{...s,end:Math.max(s.start+0.05,s.end-NUDGE)}:s); }
-      }
-    };
+    const h=e=>keyHandlerRef.current?.(e);
     window.addEventListener('keydown',h);
     return()=>window.removeEventListener('keydown',h);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[currentTime,duration,isPlaying,undoStack,selection]);
+  },[]);
 
   // ═══════════════════════════════════════════
   // PLAYBACK
@@ -560,28 +445,53 @@ export default function Waveline() {
   const handlePlayPause=useCallback(()=>{
     if(!audioRef.current||!audioUrl) return;
     if(isPlaying){audioRef.current.pause();setIsPlaying(false);}
-    else{audioRef.current.play().then(()=>setIsPlaying(true)).catch(()=>{});}
-  },[isPlaying,audioUrl]);
+    else{audioRef.current.play().then(()=>setIsPlaying(true)).catch(err=>{ if(err?.name!=='AbortError') toast('Playback error: '+(err?.message||err),'error'); });}
+  },[isPlaying,audioUrl,toast]);
 
   const handleStop=()=>{ audioRef.current?.pause(); seek(0); setIsPlaying(false); };
 
   // ═══════════════════════════════════════════
   // FILE
   // ═══════════════════════════════════════════
-  const loadFile=async file=>{
-    if(!file) return;
-    if(audioUrl) URL.revokeObjectURL(audioUrl);
-    setAudioFile(file); setAudioUrl(URL.createObjectURL(file));
-    setTranscript([]); setPeaks(null); setCurrentTime(0); setDuration(0);
-    setIsPlaying(false); setZoom(1); setScrollLeft(0); scrollLeftRef.current=0;
+  // Clears all per-file state. Bumps loadIdRef so in-flight decode or
+  // transcription results for the previous file are ignored.
+  const resetAll=()=>{
+    loadIdRef.current++;
+    const a=audioRef.current;
+    if(a){ a.pause(); if(a.hasAttribute('src')){ a.removeAttribute('src'); a.load(); } } // fully release the old media
+    if(audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+    audioUrlRef.current='';
+    setAudioFile(null); setAudioUrl('');
+    setTranscript([]); setPeaks(null); peaksRef.current=null; setCurrentTime(0); setDuration(0);
+    setIsPlaying(false); setIsTranscribing(false); setZoom(1); setScrollLeft(0); scrollLeftRef.current=0;
     setDeletedRanges([]); setUndoStack([]); setSelection(null); setSnapIndicator(null);
+    setEditingId(null); setContextMenu(null);
     audioBufferRef.current=null;
     if(timelineWrapRef.current) timelineWrapRef.current.scrollLeft=0;
+  };
+
+  const loadFile=async file=>{
+    if(!file) return;
+    if(!isAudioFile(file)) { toast(`"${file.name}" does not look like an audio file`,'error'); return; }
+    resetAll();
+    const myId=loadIdRef.current;
+    const url=URL.createObjectURL(file);
+    audioUrlRef.current=url;
+    setAudioFile(file); setAudioUrl(url);
+    if(file.size>LARGE_FILE_MB*1e6) toast(`Large file (${(file.size/1e6).toFixed(0)} MB): it is decoded fully in memory, so editing may be slow`,'warn');
     try {
       const {peaks:p,audioBuffer}=await decodeFile(file);
+      if(loadIdRef.current!==myId) return; // a newer file was loaded meanwhile
       setPeaks(p); peaksRef.current=p; audioBufferRef.current=audioBuffer;
-    } catch(err) { toast('Decode error: '+err.message,'error'); }
+    } catch(err) {
+      if(loadIdRef.current===myId) toast('Could not decode this file: '+(err?.message||'unsupported format'),'error');
+    }
   };
+  const onFileChosen=e=>{ const f=e.target.files?.[0]; e.target.value=''; loadFile(f); }; // reset so the same file can be chosen again
+  const onDropFile=e=>{ e.preventDefault(); setIsDragOver(false); const f=e.dataTransfer.files?.[0]; if(f) loadFile(f); };
+
+  // revoke the current object URL on unmount
+  useEffect(()=>()=>{ if(audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current); },[]);
 
   // ═══════════════════════════════════════════
   // TIMELINE INTERACTION
@@ -608,7 +518,14 @@ export default function Waveline() {
   },[seek]);
 
   const handleTimelineScroll=useCallback(e=>{ scrollLeftRef.current=e.target.scrollLeft; setScrollLeft(e.target.scrollLeft); },[]);
-  const handleWheel=useCallback(e=>{ if(!e.ctrlKey&&!e.metaKey) return; e.preventDefault(); setZoom(z=>Math.max(.05,Math.min(50,z*(e.deltaY<0?1.15:.87)))); },[]);
+  // Ctrl/Cmd+wheel zoom. React's onWheel is passive, so preventDefault() there
+  // is ignored and the browser page zooms too; use a native listener instead.
+  useEffect(()=>{
+    const el=containerRef.current; if(!el) return;
+    const onWheel=e=>{ if(!e.ctrlKey&&!e.metaKey) return; e.preventDefault(); setZoom(z=>Math.max(.05,Math.min(50,z*(e.deltaY<0?1.15:.87)))); };
+    el.addEventListener('wheel',onWheel,{passive:false});
+    return()=>el.removeEventListener('wheel',onWheel);
+  },[]);
 
   // Zoom to fit selection
   const zoomToSelection=()=>{
@@ -629,25 +546,27 @@ export default function Waveline() {
   // ═══════════════════════════════════════════
   const handleTranscribe=async()=>{
     if(!audioFile){toast('Upload audio first','error');return;}
-    if(!groqKey){toast('Groq API key missing','error');setShowSettings(true);return;}
+    if(!groqKey.trim()){toast('Groq API key missing','error');setShowSettings(true);return;}
+    if(audioFile.size>GROQ_MAX_MB*1e6) toast(`File is ${(audioFile.size/1e6).toFixed(0)} MB; Groq may reject files over ${GROQ_MAX_MB} MB`,'warn');
+    const myId=loadIdRef.current;
     setIsTranscribing(true);
     try{
       const fd=new FormData();
       fd.append('file',audioFile); fd.append('model','whisper-large-v3');
       fd.append('response_format','verbose_json'); fd.append('language','fa');
       fd.append('timestamp_granularities[]','segment');
-      const res=await fetch('https://api.groq.com/openai/v1/audio/transcriptions',{method:'POST',headers:{Authorization:`Bearer ${groqKey}`},body:fd});
-      if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.error?.message||`HTTP ${res.status}`);}
-      const data=await res.json();
-      let segs=[];
-      if(Array.isArray(data.segments)&&data.segments.length)
-        segs=data.segments.filter(s=>s.text?.trim()).map((s,i)=>({id:i,text:s.text.trim(),start:s.start,end:s.end}));
-      else {
-        const parts=data.text.split(/([؟!.]+)/g),sents=[];
-        for(let i=0;i<parts.length;i+=2){const t=(parts[i]||'').trim();if(t.length>3)sents.push(t+(parts[i+1]||''));}
-        const step=(duration||60)/Math.max(sents.length,1);
-        segs=sents.map((t,i)=>({id:i,text:t.trim(),start:i*step,end:(i+1)*step}));
+      const res=await fetch('https://api.groq.com/openai/v1/audio/transcriptions',{method:'POST',headers:{Authorization:`Bearer ${groqKey.trim()}`},body:fd});
+      if(!res.ok){
+        const e=await res.json().catch(()=>({}));
+        if(res.status===401) throw new Error('Groq rejected the API key (401). Check it in Settings.');
+        if(res.status===413) throw new Error(`File too large for Groq (limit about ${GROQ_MAX_MB} MB on the free tier).`);
+        if(res.status===429) throw new Error('Groq rate limit reached (429). Try again later.');
+        throw new Error(e.error?.message||`HTTP ${res.status}`);
       }
+      const data=await res.json();
+      if(loadIdRef.current!==myId) return; // file changed while transcribing
+      const segs=segmentsFromWhisper(data, durationRef.current);
+      if(!segs.length){toast('No speech found in the transcription','warn');return;}
       // Snap all segment boundaries to actual silence in the waveform.
       // This corrects Whisper's imprecise timestamps so segment edges
       // visually align with natural pauses — and makes all cuts sample-clean.
@@ -655,27 +574,27 @@ export default function Waveline() {
       setTranscript(snapped);
       setDeletedRanges([]); setUndoStack([]);
       toast(`Done — ${snapped.length} segments`,'success');
-    }catch(err){toast('Transcription error: '+err.message,'error');}
-    finally{setIsTranscribing(false);}
+    }catch(err){ if(loadIdRef.current===myId) toast('Transcription error: '+err.message,'error'); }
+    finally{ if(loadIdRef.current===myId) setIsTranscribing(false); }
   };
 
   // ═══════════════════════════════════════════
   // DELETION LOGIC
   // ═══════════════════════════════════════════
-  const mergeRanges=ranges=>{
-    const sorted=[...ranges].sort((a,b)=>a.start-b.start), out=[];
-    for(const r of sorted)
-      if(out.length&&r.start<=out[out.length-1].end+0.001) out[out.length-1].end=Math.max(out[out.length-1].end,r.end);
-      else out.push({...r});
-    return out;
-  };
+  const deletedRangesRef=useRef([]);
+  useEffect(()=>{ deletedRangesRef.current=deletedRanges; },[deletedRanges]);
 
   const deleteRange=useCallback((range,label='range')=>{
     if(!range||range.end-range.start<0.001) return;
     const affected=transcriptSnap.current.filter(s=>s.start>=range.start-0.001&&s.end<=range.end+0.001);
-    setUndoStack(u=>[...u,{segs:affected,range,label}]);
+    // Snapshot the cut list: once ranges are merged, the new range can no
+    // longer be found by value, so undo restores the previous list instead.
+    const prevDeleted=deletedRangesRef.current;
+    setUndoStack(u=>[...u,{segs:affected,prevDeleted,label}]);
     setTranscript(t=>t.filter(s=>!(s.start>=range.start-0.001&&s.end<=range.end+0.001)));
-    setDeletedRanges(d=>mergeRanges([...d,range]));
+    const next=mergeRanges([...prevDeleted,range]);
+    deletedRangesRef.current=next; // keep in sync immediately for rapid repeated cuts
+    setDeletedRanges(next);
     setSelection(null);
   },[]);
 
@@ -696,8 +615,8 @@ export default function Waveline() {
     // - if next exists: next.start + 200ms (covers any tail spillover)
     // - if last segment: seg.end + 500ms
     const end=next
-      ? Math.min(durationRef.current, next.start + 0.2)  // next.start + 200ms aggressive pad
-      : Math.min(durationRef.current, seg.end + 0.5);
+      ? Math.min(durationRef.current, next.start + NEXT_SEG_PAD)
+      : Math.min(durationRef.current, seg.end + LAST_SEG_PAD);
     deleteRange({start:seg.start,end},`"${seg.text.slice(0,20)}…"`);
   },[deleteRange]);
 
@@ -726,7 +645,8 @@ export default function Waveline() {
     const last=undoStack[undoStack.length-1];
     setUndoStack(u=>u.slice(0,-1));
     if(last.segs.length) setTranscript(t=>[...t,...last.segs].sort((a,b)=>a.start-b.start));
-    setDeletedRanges(d=>mergeRanges(d.filter(r=>!(Math.abs(r.start-last.range.start)<0.001&&Math.abs(r.end-last.range.end)<0.001))));
+    deletedRangesRef.current=last.prevDeleted;
+    setDeletedRanges(last.prevDeleted);
     toast('Undone','success');
   },[undoStack,toast]);
 
@@ -738,27 +658,59 @@ export default function Waveline() {
     if(!deletedRanges.length){toast('No cuts to apply','info');return;}
     setIsSaving(true);
     try{
+      // let React paint the "Saving..." state before the heavy synchronous work
+      await new Promise(r=>setTimeout(r,30));
       const buf=audioBufferRef.current, dur=buf.duration;
-      const sorted=[...deletedRanges].sort((a,b)=>a.start-b.start);
-      const keep=[]; let cur=0;
-      for(const d of sorted){if(d.start>cur+0.001)keep.push({start:cur,end:d.start});cur=Math.max(cur,d.end);}
-      if(cur<dur-0.001)keep.push({start:cur,end:dur});
+      const keep=keepRangesFrom(deletedRanges,dur);
       if(!keep.length){toast('All audio deleted','warn');return;}
       const spliced=spliceBuffer(buf,keep);
       if(!spliced){toast('Splice failed','error');return;}
       const blob=encodeWAV(spliced);
       const base=(audioFile?.name||'audio').replace(/\.[^.]+$/,'');
-      const a=document.createElement('a');
-      a.href=URL.createObjectURL(blob); a.download=`${base}_edited.wav`; a.click();
+      downloadBlob(blob,`${base}_edited.wav`);
       toast(`Saved: ${base}_edited.wav  (${(blob.size/1e6).toFixed(1)} MB)`,'success');
     }catch(err){toast('Save error: '+err.message,'error');}
     finally{setIsSaving(false);}
   };
 
   // export transcript
-  const dl=(c,n)=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([c],{type:'text/plain'}));a.download=n;a.click();};
-  const exportSRT=()=>dl(transcript.map((s,i)=>`${i+1}\n${fmtSRT(s.start)} --> ${fmtSRT(s.end)}\n${s.text}\n`).join('\n'),'transcript.srt');
-  const exportTXT=()=>dl(transcript.map(s=>`${fmt(s.start)}: ${s.text}`).join('\n'),'transcript.txt');
+  // When there are cuts, timestamps are mapped onto the edited timeline so
+  // they line up with the saved "_edited.wav".
+  const dl=(c,n)=>downloadBlob(new Blob([c],{type:'text/plain;charset=utf-8'}),n);
+  const exportName=ext=>{
+    const base=(audioFile?.name||'transcript').replace(/\.[^.]+$/,'');
+    return `${base}${deletedRanges.length?'_edited':''}.${ext}`;
+  };
+  const tmap=t=>deletedRanges.length?toEditedTime(t,deletedRanges):t;
+  const exportSRT=()=>dl(transcript.map((s,i)=>`${i+1}\n${fmtSRT(tmap(s.start))} --> ${fmtSRT(tmap(s.end))}\n${s.text}\n`).join('\n'),exportName('srt'));
+  const exportTXT=()=>dl(transcript.map(s=>`${fmt(tmap(s.start))}: ${s.text}`).join('\n'),exportName('txt'));
+
+  keyHandlerRef.current=e=>{
+    const el=document.activeElement, tag=el?.tagName;
+    if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||el?.isContentEditable) return;
+    if(!audioUrl) return;
+    // Nudge selection end with Shift+Alt+Arrow (10 ms). Checked first so it
+    // does not also trigger the Shift+Arrow 10 s seek below.
+    if(selection&&e.shiftKey&&e.altKey&&(e.code==='ArrowRight'||e.code==='ArrowLeft')) {
+      e.preventDefault();
+      const NUDGE=0.01;
+      if(e.code==='ArrowRight') setSelection(s=>s?{...s,end:Math.min(duration,s.end+NUDGE)}:s);
+      else setSelection(s=>s?{...s,end:Math.max(s.start+0.05,s.end-NUDGE)}:s);
+      return;
+    }
+    if(e.code==='Space')      { e.preventDefault(); if(!e.repeat) handlePlayPause(); return; }
+    if(e.code==='ArrowLeft')  { e.preventDefault(); seek(Math.max(0,currentTime-(e.shiftKey?10:5))); return; }
+    if(e.code==='ArrowRight') { e.preventDefault(); seek(Math.min(duration,currentTime+(e.shiftKey?10:5))); return; }
+    if(e.code==='Home')       { e.preventDefault(); seek(0); return; }
+    if(e.code==='End')        { e.preventDefault(); seek(duration); return; }
+    if(e.code==='Escape')     { setSelection(null); setContextMenu(null); return; }
+    if((e.ctrlKey||e.metaKey)&&e.code==='KeyZ') { e.preventDefault(); handleUndo(); return; }
+    if(e.ctrlKey||e.metaKey||e.altKey) return; // leave browser shortcuts (e.g. Ctrl +/-) alone
+    if(e.key==='+'||e.key==='=') { e.preventDefault(); setZoom(z=>Math.min(50,z*1.5)); return; }
+    if(e.key==='-')           { e.preventDefault(); setZoom(z=>Math.max(.05,z/1.5)); return; }
+    // Delete or Backspace (Mac keyboards have no Delete key) cuts the selection
+    if((e.code==='Delete'||e.code==='Backspace')&&selection&&selection.end-selection.start>0.05) { e.preventDefault(); handleDeleteSelection(); }
+  };
 
   // ═══════════════════════════════════════════
   // COMPUTED STATS
@@ -779,7 +731,6 @@ export default function Waveline() {
   return (
     <div style={{height:'100vh',display:'flex',flexDirection:'column',background:T.bg,color:T.text,fontFamily:'"Vazirmatn","Inter",system-ui,sans-serif',overflow:'hidden',userSelect:'none'}}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;700&display=swap');
         *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
         ::-webkit-scrollbar{width:5px;height:5px}
         ::-webkit-scrollbar-track{background:transparent}
@@ -828,9 +779,9 @@ export default function Waveline() {
       {showSettings&&(
         <div style={{flexShrink:0,background:T.surface,borderBottom:`1px solid ${T.border}`,padding:'8px 14px',display:'flex',alignItems:'center',gap:10}}>
           <span style={{fontSize:12,color:T.textSec,whiteSpace:'nowrap'}}>Groq API Key</span>
-          <input type="password" value={groqKey} onChange={e=>setGroqKey(e.target.value)} placeholder="gsk_..." dir="ltr"
+          <input type="password" aria-label="Groq API key" autoComplete="off" value={groqKey} onChange={e=>setGroqKey(e.target.value)} placeholder="gsk_..." dir="ltr"
             style={{flex:1,maxWidth:440,padding:'5px 10px',background:T.raised,border:`1px solid ${T.border}`,borderRadius:6,color:T.text,fontSize:13,outline:'none',fontFamily:'monospace'}}/>
-          <button onClick={()=>{localStorage.setItem('groq_key',groqKey);toast('Saved','success');setShowSettings(false);}}
+          <button onClick={()=>{const k=groqKey.trim();setGroqKey(k);if(k)localStorage.setItem('groq_key',k);else localStorage.removeItem('groq_key');toast(k?'Saved (stored in this browser only)':'Key removed','success');setShowSettings(false);}}
             style={{padding:'5px 14px',background:T.accent,border:'none',borderRadius:6,color:'#fff',cursor:'pointer',fontWeight:600,fontSize:13,fontFamily:'inherit'}}>Save</button>
           <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" style={{fontSize:11,color:T.accent,textDecoration:'none'}}>Get key ↗</a>
         </div>
@@ -849,7 +800,6 @@ export default function Waveline() {
                   <Upload size={15}/> Upload Audio
                 </button>
                 <span style={{fontSize:12,color:T.muted}}>MP3 · WAV · M4A · FLAC</span>
-                <input ref={fileInputRef} type="file" accept="audio/*" onChange={e=>loadFile(e.target.files?.[0])} style={{display:'none'}}/>
               </div>
             ):(
               <>
@@ -857,7 +807,7 @@ export default function Waveline() {
                 <IconBtn onClick={()=>seek(Math.max(0,currentTime-5))} title="Back 5s (←)"><SkipBack size={14}/></IconBtn>
                 <button onClick={handlePlayPause}
                   style={{width:34,height:34,borderRadius:'50%',flexShrink:0,background:isPlaying?T.amber:T.accent,border:'none',cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',color:isPlaying?T.bg:'#fff',transition:'background .15s'}}
-                  title="Play/Pause (Space)">
+                  title="Play/Pause (Space)" aria-label={isPlaying?'Pause':'Play'}>
                   {isPlaying?<Pause size={15}/>:<Play size={15} fill="currentColor"/>}
                 </button>
                 <IconBtn onClick={()=>seek(Math.min(duration,currentTime+5))} title="Forward 5s (→)"><SkipForward size={14}/></IconBtn>
@@ -871,11 +821,11 @@ export default function Waveline() {
                 </IconBtn>
                 <input type="range" min="0" max="1" step="0.02" value={isMuted?0:volume}
                   onChange={e=>{setVolume(parseFloat(e.target.value));setIsMuted(false);}}
-                  style={{width:64,accentColor:T.accent}} title="Volume"/>
+                  style={{width:64,accentColor:T.accent}} title="Volume" aria-label="Volume"/>
                 <div style={{width:1,height:22,background:T.border,margin:'0 6px',flexShrink:0}}/>
 
                 {[0.5,0.75,1,1.25,1.5,2].map(r=>(
-                  <button key={r} onClick={()=>setPlaybackRate(r)}
+                  <button key={r} type="button" onClick={()=>setPlaybackRate(r)} aria-pressed={playbackRate===r} aria-label={`Playback speed ${r}x`}
                     style={{padding:'3px 7px',background:playbackRate===r?T.accentDim:'none',border:`1px solid ${playbackRate===r?T.accent:'transparent'}`,borderRadius:5,color:playbackRate===r?T.accent:T.muted,cursor:'pointer',fontSize:11,fontFamily:'monospace',transition:'all .1s'}}>
                     {r}×
                   </button>
@@ -906,27 +856,24 @@ export default function Waveline() {
                 <IconBtn onClick={()=>setZoom(z=>Math.min(50,z*1.5))} title="Zoom in (+)"><ZoomIn size={14}/></IconBtn>
                 <div style={{width:1,height:22,background:T.border,margin:'0 6px',flexShrink:0}}/>
                 <IconBtn onClick={()=>fileInputRef.current?.click()} title="New file"><Upload size={14}/></IconBtn>
-                <IconBtn danger onClick={()=>{URL.revokeObjectURL(audioUrl);setAudioUrl('');setAudioFile(null);setTranscript([]);setPeaks(null);setCurrentTime(0);setDuration(0);setDeletedRanges([]);setUndoStack([]);setSelection(null);audioBufferRef.current=null;}} title="Remove">
+                <IconBtn danger onClick={()=>{ if(deletedRanges.length&&!window.confirm('Remove this file? Unsaved cuts will be lost.')) return; resetAll(); }} title="Remove file">
                   <Trash2 size={14}/>
                 </IconBtn>
-                <input ref={fileInputRef} type="file" accept="audio/*" onChange={e=>loadFile(e.target.files?.[0])} style={{display:'none'}}/>
               </>
             )}
           </div>
 
           {/* TIMELINE */}
           <div ref={containerRef} style={{flex:1,display:'flex',flexDirection:'column',overflow:'hidden',background:T.bg}}
-            onWheel={handleWheel}
             onDragOver={e=>{e.preventDefault();setIsDragOver(true);}}
             onDragLeave={()=>setIsDragOver(false)}
-            onDrop={e=>{e.preventDefault();setIsDragOver(false);const f=e.dataTransfer.files?.[0];if(f&&f.type.startsWith('audio/'))loadFile(f);}}>
+            onDrop={onDropFile}>
 
             {!audioUrl?(
               <div style={{flex:1,display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:16,margin:24,borderRadius:16,cursor:'pointer',border:`2px dashed ${isDragOver?T.accent:T.border}`,background:isDragOver?T.accentDim+'30':'transparent',transition:'all .2s'}}
+                role="button" tabIndex={0} aria-label="Choose an audio file or drop one here"
                 onClick={()=>fileInputRef.current?.click()}
-                onDragOver={e=>{e.preventDefault();setIsDragOver(true);}}
-                onDragLeave={()=>setIsDragOver(false)}
-                onDrop={e=>{e.preventDefault();setIsDragOver(false);const f=e.dataTransfer.files?.[0];if(f)loadFile(f);}}>
+                onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();fileInputRef.current?.click();}}}>
                 <div style={{width:72,height:72,borderRadius:'50%',background:T.surface,display:'flex',alignItems:'center',justifyContent:'center',border:`1px solid ${T.border}`}}>
                   <Upload size={30} style={{color:T.accent}}/>
                 </div>
@@ -934,7 +881,6 @@ export default function Waveline() {
                   <p style={{fontWeight:600,marginBottom:6,fontSize:15}}>Drop audio file here</p>
                   <p style={{fontSize:12,color:T.muted}}>or click to browse  ·  MP3, WAV, M4A, FLAC</p>
                 </div>
-                <input ref={fileInputRef} type="file" accept="audio/*" onChange={e=>loadFile(e.target.files?.[0])} style={{display:'none'}}/>
               </div>
             ):(
               <div style={{flex:1,display:'flex',flexDirection:'column',overflow:'hidden'}}>
@@ -952,13 +898,13 @@ export default function Waveline() {
                     <div style={{width:totalW,position:'relative'}}>
 
                       {/* RULER */}
-                      <canvas ref={rulerRef} height={28} width={Math.max(1,containerWidth-60)}
-                        style={{display:'block',cursor:'col-resize',position:'sticky',left:0,zIndex:3}}
+                      <canvas ref={rulerRef} aria-hidden="true"
+                        style={{width:Math.max(1,containerWidth-60),height:28,display:'block',cursor:'col-resize',position:'sticky',left:0,zIndex:3}}
                         onClick={e=>{if(!duration)return;const rect=e.currentTarget.getBoundingClientRect();seek((e.clientX-rect.left+scrollLeftRef.current)/pxPerSecRef.current);}}/>
 
                       {/* WAVEFORM */}
-                      <canvas ref={waveRef} height={90} width={Math.max(1,containerWidth-60)}
-                        style={{display:'block',cursor:isDragging?'crosshair':'text',position:'sticky',left:0,zIndex:3,borderBottom:`1px solid ${T.border}`}}
+                      <canvas ref={waveRef} role="img" aria-label="Waveform. Drag to select a range, click to seek, right-click a segment for options."
+                        style={{width:Math.max(1,containerWidth-60),height:90,display:'block',cursor:isDragging?'crosshair':'text',position:'sticky',left:0,zIndex:3,borderBottom:`1px solid ${T.border}`}}
                         onMouseDown={handleWaveMouseDown}
                         onMouseUp={handleWaveMouseUp}
                         onContextMenu={e=>{
@@ -1021,7 +967,7 @@ export default function Waveline() {
                   </>}
 
                   <div style={{flex:1}}/>
-                  <span style={{fontSize:10,color:T.muted}}>Drag waveform · Del to cut · Snap to segments · Ctrl+Z undo · Ctrl+Scroll zoom</span>
+                  <span style={{fontSize:10,color:T.muted}}>Drag waveform · Del/Backspace to cut · Snap to segments · Ctrl+Z undo · Ctrl+Scroll zoom</span>
                 </div>
               </div>
             )}
@@ -1057,6 +1003,8 @@ export default function Waveline() {
                 const color=T.trackColors[i%T.trackColors.length];
                 return(
                   <div key={seg.id} className="wl-seg" onClick={()=>seek(seg.start)} onContextMenu={e=>handleSegRightClick(e,seg)}
+                    role="button" tabIndex={0} aria-current={isAct?'true':undefined} aria-label={`${fmt(seg.start)}: ${seg.text}`}
+                    onKeyDown={e=>{if(e.target!==e.currentTarget)return;if(e.key==='Enter'){e.preventDefault();seek(seg.start);}}}
                     style={{padding:'9px 11px',borderRadius:8,cursor:'pointer',background:isAct?T.raised:T.bg,border:`1px solid ${isAct?color:isMis?T.error+'55':T.border}`,transition:'border-color .15s,background .15s',userSelect:'text'}}>
                     <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:5}}>
                       <span style={{fontSize:10,fontFamily:'monospace',color,letterSpacing:'.3px'}} dir="ltr">{fmt(seg.start)} → {fmt(seg.end)}</span>
@@ -1109,8 +1057,9 @@ export default function Waveline() {
           onDelete={()=>deleteSegment(contextMenu.segment)}/>
       )}
 
+      <input ref={fileInputRef} type="file" accept="audio/*,.m4a,.mp3,.wav,.flac,.ogg,.opus,.webm" onChange={onFileChosen} style={{display:'none'}} aria-hidden="true" tabIndex={-1}/>
       <Toast toasts={toasts} onDismiss={dismissToast}/>
-      <audio ref={audioRef} src={audioUrl} crossOrigin="anonymous" preload="metadata"/>
+      <audio ref={audioRef} src={audioUrl||undefined} crossOrigin="anonymous" preload="metadata"/>
     </div>
   );
 }
