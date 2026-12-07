@@ -7,3 +7,10 @@ dist/
 .DS_Store
 .vercel
 .env*
+
+# private keys / credentials (never commit)
+ghp_*
+*.key
+*.pem
+id_*
+*.swp
