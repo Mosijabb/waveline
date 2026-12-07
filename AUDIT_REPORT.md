@@ -1,6 +1,6 @@
 # Waveline audit, 2026-12-07
 
-Branch: `audit/2026-12-07` (local only, nothing pushed or deployed). The original HEAD is recorded in `~/projects-backups/2026-12-07-pass4/waveline.HEAD`.
+Branch: `audit/2026-12-07`, merged into local `main`; the branch is pushed. Production `main` was only history-cleaned. The original HEAD is recorded in `~/projects-backups/2026-12-07-pass4/waveline.HEAD`.
 
 ## What the app is
 
@@ -70,10 +70,13 @@ Not verified: a real Groq transcription (paid external API, not called), and a d
 
 ## To-do
 
-- [ ] **URGENT:** rotate the leaked SSH key. Remove its public half from every `authorized_keys` and every GitHub or GitLab deploy key or account key it was added to. The key is now in `~/.secrets/waveline/`.
-- [ ] **URGENT:** if the `ghp_…` file name is a real GitHub personal access token, revoke it at github.com/settings/tokens.
-- [ ] **URGENT:** purge the key (and `Test.m4a` if it is personal) from git history with `git filter-repo --path <file> --invert-paths`, or make the repo private. Force-pushing is your call. Forks and clones keep the old history.
-- [ ] Review the 6 commits on `audit/2026-12-07`, merge into `main`, and push.
+- [x] **Done (2026-12-07):** the `ghp_…` string in the file name was a **live GitHub token**. It was revoked through GitHub's credential-revocation API and now returns 401.
+- [ ] **URGENT:** check github.com/settings/security-log (and your repos) for activity between 2026-07-28 and 2026-12-07 that you don't recognise. The token was public for that whole time.
+- [x] **Done:** the leaked SSH key is not accepted by GitHub (`Permission denied`). It is kept in `~/.secrets/waveline/`.
+- [ ] If you ever added that key's public half to a server's `authorized_keys`, remove it there.
+- [x] **Done:** history rewritten with `git filter-repo`, removing the key pair, `Test.m4a` and the swap file. GitHub `main` was force-pushed with the same app code production already ran. The repo has no forks and no other refs.
+- [ ] GitHub can still serve the old commits (e.g. `0f55221`) to anyone who has their IDs. To purge them, ask GitHub Support to remove cached views and dangling commits for `Mosijabb/waveline`.
+- [ ] The audit fixes are merged into local `main` and pushed as branch `audit/2026-12-07` (Vercel builds a preview). Check the preview (CSP, Groq call), then: `git push origin main`.
 - [ ] In Vercel, check that `GROQ_API_KEY` is set only if you need it. Leave `TRANSCRIBE_ACCESS_TOKEN` unset unless you wire the proxy up deliberately.
 - [ ] After the next deploy, open the site and check the browser console for CSP violations (fonts, Groq call).
 - [ ] Migrate CRA to Vite (plan item 2).
