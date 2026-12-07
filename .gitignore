@@ -14,3 +14,7 @@ ghp_*
 *.pem
 id_*
 *.swp
+
+# local sample audio (may contain personal voice data)
+_archive/*.m4a
+*.m4a
