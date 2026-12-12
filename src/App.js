@@ -306,6 +306,10 @@ export default function Waveline() {
 
   // app
   const [groqKey,      setGroqKey]      = useState(localStorage.getItem('groq_key')||'');
+  // Settings: Whisper model and spoken language (kept in this browser).
+  const [groqModel,    setGroqModel]    = useState(localStorage.getItem('groq_model')||'whisper-large-v3');
+  const [sttLang,      setSttLang]      = useState(localStorage.getItem('stt_lang')||'fa');
+  const [keyCheck,     setKeyCheck]     = useState(null);
   const [showSettings, setShowSettings] = useState(!localStorage.getItem('groq_key'));
   const [toasts,       setToasts]       = useState([]);
   const [isDragOver,   setIsDragOver]   = useState(false);
@@ -552,8 +556,8 @@ export default function Waveline() {
     setIsTranscribing(true);
     try{
       const fd=new FormData();
-      fd.append('file',audioFile); fd.append('model','whisper-large-v3');
-      fd.append('response_format','verbose_json'); fd.append('language','fa');
+      fd.append('file',audioFile); fd.append('model',groqModel);
+      fd.append('response_format','verbose_json'); if(sttLang!=='auto') fd.append('language',sttLang);
       fd.append('timestamp_granularities[]','segment');
       const res=await fetch('https://api.groq.com/openai/v1/audio/transcriptions',{method:'POST',headers:{Authorization:`Bearer ${groqKey.trim()}`},body:fd});
       if(!res.ok){
@@ -777,13 +781,37 @@ export default function Waveline() {
 
       {/* SETTINGS */}
       {showSettings&&(
-        <div style={{flexShrink:0,background:T.surface,borderBottom:`1px solid ${T.border}`,padding:'8px 14px',display:'flex',alignItems:'center',gap:10}}>
+        <div style={{flexShrink:0,background:T.surface,borderBottom:`1px solid ${T.border}`,padding:'8px 14px',display:'flex',alignItems:'center',gap:10,flexWrap:'wrap'}}>
           <span style={{fontSize:12,color:T.textSec,whiteSpace:'nowrap'}}>Groq API Key</span>
           <input type="password" aria-label="Groq API key" autoComplete="off" value={groqKey} onChange={e=>setGroqKey(e.target.value)} placeholder="gsk_..." dir="ltr"
             style={{flex:1,maxWidth:440,padding:'5px 10px',background:T.raised,border:`1px solid ${T.border}`,borderRadius:6,color:T.text,fontSize:13,outline:'none',fontFamily:'monospace'}}/>
-          <button onClick={()=>{const k=groqKey.trim();setGroqKey(k);if(k)localStorage.setItem('groq_key',k);else localStorage.removeItem('groq_key');toast(k?'Saved (stored in this browser only)':'Key removed','success');setShowSettings(false);}}
+          <select aria-label="Transcription model" value={groqModel} onChange={e=>setGroqModel(e.target.value)}
+            style={{padding:'5px 8px',background:T.raised,border:`1px solid ${T.border}`,borderRadius:6,color:T.text,fontSize:12,fontFamily:'inherit'}}>
+            <option value="whisper-large-v3">Whisper large v3 (most accurate)</option>
+            <option value="whisper-large-v3-turbo">Whisper large v3 turbo (faster, cheaper)</option>
+          </select>
+          <select aria-label="Spoken language" value={sttLang} onChange={e=>setSttLang(e.target.value)}
+            style={{padding:'5px 8px',background:T.raised,border:`1px solid ${T.border}`,borderRadius:6,color:T.text,fontSize:12,fontFamily:'inherit'}}>
+            <option value="fa">Persian</option>
+            <option value="en">English</option>
+            <option value="auto">Detect automatically</option>
+          </select>
+          <button onClick={async()=>{
+              const k=groqKey.trim(); if(!k){setKeyCheck({ok:false,text:'Enter a key first'});return;}
+              setKeyCheck({ok:null,text:'Testing…'});
+              try{
+                const r=await fetch('https://api.groq.com/openai/v1/models',{headers:{Authorization:`Bearer ${k}`}});
+                if(r.status===401) return setKeyCheck({ok:false,text:'Groq rejected this key (401)'});
+                if(!r.ok) return setKeyCheck({ok:false,text:`Groq answered HTTP ${r.status}`});
+                const ids=((await r.json()).data||[]).map(m=>m.id);
+                setKeyCheck(ids.includes(groqModel)?{ok:true,text:'Key works; model available'}:{ok:false,text:`Key works, but ${groqModel} isn't offered to it`});
+              }catch{setKeyCheck({ok:false,text:'Could not reach Groq'});}
+            }}
+            style={{padding:'5px 12px',background:'transparent',border:`1px solid ${T.border}`,borderRadius:6,color:T.textSec,cursor:'pointer',fontSize:12,fontFamily:'inherit'}}>Test</button>
+          <button onClick={()=>{const k=groqKey.trim();setGroqKey(k);if(k)localStorage.setItem('groq_key',k);else localStorage.removeItem('groq_key');localStorage.setItem('groq_model',groqModel);localStorage.setItem('stt_lang',sttLang);toast(k?'Saved (stored in this browser only)':'Key removed','success');setShowSettings(false);setKeyCheck(null);}}
             style={{padding:'5px 14px',background:T.accent,border:'none',borderRadius:6,color:'#fff',cursor:'pointer',fontWeight:600,fontSize:13,fontFamily:'inherit'}}>Save</button>
           <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" style={{fontSize:11,color:T.accent,textDecoration:'none'}}>Get key ↗</a>
+          {keyCheck&&<span role="status" style={{fontSize:12,color:keyCheck.ok===true?'#3fb950':keyCheck.ok===false?'#f85149':T.textSec}}>{keyCheck.text}</span>}
         </div>
       )}
 

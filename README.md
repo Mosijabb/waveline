@@ -6,6 +6,8 @@ Everything runs in the browser. Transcription calls Groq directly with the user'
 
 ## Status and next steps
 
+**Update 2026-12-12:** Settings now also choose the Whisper model (large v3 or the faster turbo) and the spoken language (Persian by default, English, or auto-detect), and a **Test** button checks the Groq key and model. All are stored in the browser only. 34 tests pass; the build passes. Ship report: [SHIP_REPORT.md](SHIP_REPORT.md).
+
 **Status (2026-12-08):** Live in production; the latest deploy is not yet checked. Vercel builds production from `main` (GitHub `Mosijabb/waveline`), and `main` with the 2026-12-07 audit fixes was pushed that day. No check of that deploy is on record, and a real Groq call has never been tested. The app works for its purpose. The main debt is the deprecated Create React App toolchain: `npm audit` reports 78 issues, all in build-time packages.
 
 **Next steps**, in order:

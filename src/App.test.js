@@ -26,3 +26,23 @@ test('rejects non-audio files', () => {
   fireEvent.change(fileInput, { target: { files: [file] } });
   expect(screen.getByText(/does not look like an audio file/i)).toBeInTheDocument();
 });
+
+test('settings store the chosen model and language', () => {
+  render(<App />);
+  fireEvent.change(screen.getByLabelText(/groq api key/i), { target: { value: 'gsk_x' } });
+  fireEvent.change(screen.getByLabelText(/transcription model/i), { target: { value: 'whisper-large-v3-turbo' } });
+  fireEvent.change(screen.getByLabelText(/spoken language/i), { target: { value: 'auto' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  expect(localStorage.getItem('groq_model')).toBe('whisper-large-v3-turbo');
+  expect(localStorage.getItem('stt_lang')).toBe('auto');
+});
+
+test('Test checks the key against Groq and reports the result', async () => {
+  global.fetch = jest.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: [{ id: 'whisper-large-v3' }] }) }));
+  render(<App />);
+  fireEvent.change(screen.getByLabelText(/groq api key/i), { target: { value: 'gsk_live' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Test' }));
+  expect(await screen.findByText(/key works; model available/i)).toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith('https://api.groq.com/openai/v1/models', { headers: { Authorization: 'Bearer gsk_live' } });
+  delete global.fetch;
+});
